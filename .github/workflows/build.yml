@@ -1,0 +1,45 @@
+name: Build Vini3D
+# Gắn tag dạng v1.0 rồi push: GitHub tự dựng file cài đặt và đưa vào mục Releases.
+# Số bản trong tag phải khớp APP_VER trong mhh_html/Vini3D.html (workflow sẽ báo lỗi nếu lệch).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Doc so ban
+        id: v
+        shell: pwsh
+        run: |
+          $m = Select-String -Path mhh_html/Vini3D.html -Pattern "const APP_VER='([^']+)'"
+          $ver = $m.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.TrimStart('v') -ne $ver) { throw "Tag $env:GITHUB_REF_NAME khong khop APP_VER $ver" }
+          "ver=$ver" >> $env:GITHUB_OUTPUT
+      - name: Cai thu vien
+        run: python -m pip install --upgrade pip pyinstaller -r requirements.txt
+      - name: Dong goi exe
+        run: python -m PyInstaller --noconfirm --clean --windowed --onedir --name Vini3D --icon vini3d.ico --add-data "mhh_html;mhh_html" --add-data "vini3d.ico;." --add-data "vini3d.lsp;." --collect-all webview mhh_main.py
+      - name: Tao file cai dat
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVer=${{ steps.v.outputs.ver }} installer\Vini3D.iss
+      - name: Dang len Releases
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: installer/Output/Vini3D-Setup-${{ steps.v.outputs.ver }}.exe
+          generate_release_notes: true
+      - name: Luu ban dung thu
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vini3D-Setup
+          path: installer/Output/*.exe
