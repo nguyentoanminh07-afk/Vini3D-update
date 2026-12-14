@@ -1,0 +1,228 @@
+;;; vini3d.lsp - cau noi AutoCAD LT 2024 <-> Vini3D (khong can COM, chi dung AutoLISP)
+;;;   V3    : gui cac net / block dang chon sang Vini3D
+;;;   V3IN  : lay cac net Vini3D da gui ve ban ve hien tai, ban chon diem dat
+;;; Thu muc trao doi (Vini3D ghi vao day luc tao file nay): xem bien *V3D-DIR*
+;;; Nap: APPLOAD > chon file nay > Add to Startup Suite (Contents) de lan sau tu nap.
+
+(setq *V3D-DIR* "@@DIR@@")
+(setq *V3D-TMP* nil)
+
+(defun v3d-num (v) (rtos v 2 6))
+(defun v3d-deg (r) (* (/ r pi) 180.0))
+
+;; ghi mot cap (ma . gia tri) cua entget ra file theo dang DXF (ma, xuong dong, gia tri)
+;; typ = loai doi tuong. Goc cua ARC trong AutoLISP la radian, DXF can do.
+(defun v3d-put (f p typ / c v)
+  (setq c (car p) v (cdr p))
+  (cond
+    ((or (= c 5) (= c 330) (= c 100) (= c 102) (= c 105) (= c -1) (= c -2) (= c -3)) nil)
+    ((and (listp v) (>= c 10) (<= c 18))
+     (write-line (itoa c) f) (write-line (v3d-num (car v)) f)
+     (write-line (itoa (+ c 10)) f) (write-line (v3d-num (cadr v)) f)
+     (if (caddr v) (progn (write-line (itoa (+ c 20)) f) (write-line (v3d-num (caddr v)) f))))
+    ((= (type v) 'STR) (write-line (itoa c) f) (write-line v f))
+    ((= (type v) 'INT) (write-line (itoa c) f) (write-line (itoa v) f))
+    ((= (type v) 'REAL)
+     (write-line (itoa c) f)
+     (write-line (v3d-num (if (and (= typ "ARC") (or (= c 50) (= c 51))) (v3d-deg v) v)) f))
+    (T nil)))
+
+;; doi tuong nam tren he truc nguoc (210 = 0 0 -1, vi du sau MIRROR): doi sang truc chuan
+(defun v3d-fix (d typ / nz out q)
+  (setq nz (cdr (assoc 210 d)))
+  (if (and nz (< (caddr nz) 0.0)
+           (or (= typ "CIRCLE") (= typ "ARC") (= typ "LWPOLYLINE")))
+    (progn
+      (foreach q d
+        (cond
+          ((and (= (car q) 10) (listp (cdr q)))
+           (setq out (cons (cons 10 (cons (- (cadr q)) (cddr q))) out)))
+          ((and (= typ "LWPOLYLINE") (= (car q) 42))
+           (setq out (cons (cons 42 (- (cdr q))) out)))
+          ((= (car q) 210) nil)
+          (T (setq out (cons q out)))))
+      (setq out (reverse out))
+      (if (= typ "ARC")
+        (setq out (subst (cons 50 (- pi (cdr (assoc 51 out)))) (assoc 50 out)
+                         (subst (cons 51 (- pi (cdr (assoc 50 out)))) (assoc 51 out) out))))
+      out)
+    d))
+
+(defun v3d-ent (f e / d p typ)
+  (setq d (entget e) typ (cdr (assoc 0 d)))
+  (setq d (v3d-fix d typ))
+  (write-line "0" f) (write-line typ f)
+  (foreach p (cdr d) (if (/= (car p) 0) (v3d-put f p typ))))
+
+;; ---- block: lam phang bang cach copy ra roi EXPLODE, tra ve danh sach doi tuong tam
+(defun v3d-copyins (e / d q)
+  (setq d '())
+  (foreach q (entget e)
+    (if (not (member (car q) '(-1 5 330 105 102))) (setq d (cons q d))))
+  (setq d (reverse d))
+  (if (assoc 66 d) (setq d (subst (cons 66 0) (assoc 66 d) d)))
+  (if (entmake d) (entlast)))
+
+(defun v3d-flat (e depth / mk c ne out sub x)
+  (setq out '())
+  (if (and (= (cdr (assoc 0 (entget e))) "INSERT") (< depth 8))
+    (progn
+      (setq mk (entlast) c (v3d-copyins e))
+      (if c
+        (progn
+          (command "_.EXPLODE" c)
+          (setq ne (entnext mk))
+          (while ne
+            (setq x ne ne (entnext ne))
+            (if (and (entget x) (= (cdr (assoc 0 (entget x))) "INSERT"))
+              (setq out (append out (v3d-flat x (1+ depth))))
+              (setq out (append out (list x)))))
+          ;; ban copy goc da bi EXPLODE xoa; neu con thi xoa
+          (if (and c (entget c) (= (cdr (assoc 0 (entget c))) "INSERT")) (entdel c)))))
+    (setq out (list e)))
+  out)
+
+(defun c:V3 ( / ss i e f n typ path r lst tmp bad units)
+  (setq path (strcat *V3D-DIR* "/from_cad.dxf"))
+  (princ "\nChon cac net / block can gui sang Vini3D: ")
+  (setq ss (ssget '((0 . "LINE,CIRCLE,ARC,LWPOLYLINE,POLYLINE,ELLIPSE,INSERT"))))
+  (if (not ss)
+    (princ "\nKhong co gi duoc chon (nhan LINE, CIRCLE, ARC, LWPOLYLINE, POLYLINE, ELLIPSE, block).")
+    (progn
+      (setq lst '() tmp '() i 0)
+      (while (< i (sslength ss))
+        (setq e (ssname ss i))
+        (if (= (cdr (assoc 0 (entget e))) "INSERT")
+          (foreach r (v3d-flat e 0) (setq lst (cons r lst) tmp (cons r tmp)))
+          (setq lst (cons e lst)))
+        (setq i (1+ i)))
+      (setq lst (reverse lst) f (open path "w"))
+      (if (not f)
+        (princ (strcat "\nKhong ghi duoc file: " path))
+        (progn
+          (setq units (getvar "INSUNITS"))
+          (write-line "0" f) (write-line "SECTION" f) (write-line "2" f) (write-line "HEADER" f)
+          (write-line "9" f) (write-line "$INSUNITS" f) (write-line "70" f) (write-line (itoa units) f)
+          (write-line "0" f) (write-line "ENDSEC" f)
+          (write-line "0" f) (write-line "SECTION" f) (write-line "2" f) (write-line "ENTITIES" f)
+          (setq n 0 bad 0)
+          (foreach e lst
+            (setq typ (cdr (assoc 0 (entget e))))
+            (if (member typ '("LINE" "CIRCLE" "ARC" "LWPOLYLINE" "POLYLINE" "ELLIPSE"))
+              (progn
+                (v3d-ent f e)
+                (if (= typ "POLYLINE")
+                  (progn
+                    (setq r (entnext e))
+                    (while (and r (/= (cdr (assoc 0 (entget r))) "SEQEND"))
+                      (v3d-ent f r) (setq r (entnext r)))
+                    (if r (v3d-ent f r))))
+                (setq n (1+ n)))
+              (setq bad (1+ bad))))
+          (write-line "0" f) (write-line "ENDSEC" f) (write-line "0" f) (write-line "EOF" f)
+          (close f)
+          (foreach e tmp (if (entget e) (entdel e)))
+          (princ (strcat "\nDa gui " (itoa n) " doi tuong sang Vini3D."
+                         (if (> bad 0) (strcat " Bo qua " (itoa bad) " doi tuong khong ho tro (SPLINE, HATCH, chu...)") "")))))))
+  (princ))
+
+;; ---------- V3IN ----------
+(defun v3d-split (s / out w ch i)
+  (setq out '() w "" i 1)
+  (while (<= i (strlen s))
+    (setq ch (substr s i 1))
+    (if (= ch "\t")
+      (progn (setq out (cons w out) w ""))
+      (setq w (strcat w ch)))
+    (setq i (1+ i)))
+  (reverse (cons w out)))
+
+(defun v3d-layer (name col lt)
+  (if (not (tblsearch "LAYER" name))
+    (progn
+      (if (and lt (/= lt "CONTINUOUS") (not (tblsearch "LTYPE" lt)))
+        (command "_.-LINETYPE" "_L" lt "acadlt.lin" ""))
+      (entmake (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord")
+                     (cons 2 name) '(70 . 0) (cons 62 col)
+                     (cons 6 (if (and lt (tblsearch "LTYPE" lt)) lt "CONTINUOUS")))))))
+
+(defun v3d-lay (n)
+  (cond ((= n "HIDDEN") (v3d-layer n 8 "DASHED"))
+        ((= n "BEND") (v3d-layer n 6 "CENTER"))
+        ((= n "DIM") (v3d-layer n 4 "CONTINUOUS"))
+        ((= n "TEXT") (v3d-layer n 2 "CONTINUOUS"))
+        (T (v3d-layer n 7 "CONTINUOUS")))
+  n)
+
+;; huy: xoa nhung gi V3IN da tao ra
+(defun v3d-undo-tmp ( / i)
+  (if *V3D-TMP*
+    (progn (setq i 0)
+      (while (< i (sslength *V3D-TMP*))
+        (if (entget (ssname *V3D-TMP* i)) (entdel (ssname *V3D-TMP* i)))
+        (setq i (1+ i)))
+      (setq *V3D-TMP* nil))))
+
+(defun v3d-mk (lst / )
+  (if (entmake lst) (progn (ssadd (entlast) *V3D-TMP*) T)))
+
+(defun c:V3IN ( / path f ln a n lay mk0 old minx miny x y r)
+  (setq path (strcat *V3D-DIR* "/to_cad.txt") n 0 minx 1e30 miny 1e30)
+  (setq f (open path "r"))
+  (if (not f)
+    (princ "\nChua co du lieu. Trong Vini3D bam 'Gui sang AutoCAD' o tab Xuat file truoc.")
+    (progn
+      (setq *V3D-TMP* (ssadd) old *error*)
+      (defun *error* (m)
+        (v3d-undo-tmp)
+        (if f (close f))
+        (setq *error* old)
+        (princ "\nVini3D: da huy, khong dua gi vao ban ve.")
+        (princ))
+      (while (setq ln (read-line f))
+        (setq a (v3d-split ln))
+        (cond
+          ((and (= (car a) "L") (>= (length a) 6))
+           (setq lay (v3d-lay (nth 1 a)))
+           (v3d-mk (list '(0 . "LINE") (cons 8 lay)
+                         (list 10 (atof (nth 2 a)) (atof (nth 3 a)) 0.0)
+                         (list 11 (atof (nth 4 a)) (atof (nth 5 a)) 0.0)))
+           (setq minx (min minx (atof (nth 2 a)) (atof (nth 4 a))) miny (min miny (atof (nth 3 a)) (atof (nth 5 a))))
+           (setq n (1+ n)))
+          ((and (= (car a) "C") (>= (length a) 5))
+           (setq lay (v3d-lay (nth 1 a)) r (atof (nth 4 a)))
+           (v3d-mk (list '(0 . "CIRCLE") (cons 8 lay)
+                         (list 10 (atof (nth 2 a)) (atof (nth 3 a)) 0.0)
+                         (cons 40 r)))
+           (setq minx (min minx (- (atof (nth 2 a)) r)) miny (min miny (- (atof (nth 3 a)) r)))
+           (setq n (1+ n)))
+          ((and (= (car a) "A") (>= (length a) 7))
+           (setq lay (v3d-lay (nth 1 a)) r (atof (nth 4 a)))
+           (v3d-mk (list '(0 . "ARC") (cons 8 lay)
+                         (list 10 (atof (nth 2 a)) (atof (nth 3 a)) 0.0)
+                         (cons 40 r)
+                         (cons 50 (* (/ (atof (nth 5 a)) 180.0) pi))
+                         (cons 51 (* (/ (atof (nth 6 a)) 180.0) pi))))
+           (setq minx (min minx (- (atof (nth 2 a)) r)) miny (min miny (- (atof (nth 3 a)) r)))
+           (setq n (1+ n)))
+          ((and (= (car a) "T") (>= (length a) 7))
+           (setq lay (v3d-lay (nth 1 a)))
+           (v3d-mk (list '(0 . "TEXT") (cons 8 lay)
+                         (list 10 (atof (nth 2 a)) (atof (nth 3 a)) 0.0)
+                         (cons 40 (atof (nth 4 a)))
+                         (cons 1 (nth 6 a))
+                         (cons 50 (* (/ (atof (nth 5 a)) 180.0) pi))))
+           (setq minx (min minx (atof (nth 2 a))) miny (min miny (atof (nth 3 a))))
+           (setq n (1+ n)))))
+      (close f) (setq f nil)
+      (if (= n 0)
+        (progn (princ "\nFile trao doi trong, khong co gi de dua vao.") (setq *error* old))
+        (progn
+          (princ (strcat "\nDa dung " (itoa n) " doi tuong tu Vini3D. Chon diem dat (goc duoi-trai cua hinh se nam tai diem do)."))
+          (command "_.MOVE" *V3D-TMP* "" (list minx miny 0.0) PAUSE)
+          (setq *V3D-TMP* nil *error* old)
+          (princ "\nDa dat xong.")))))
+  (princ))
+
+(princ "\nVini3D: da nap. Lenh V3 (gui sang Vini3D) va V3IN (lay tu Vini3D).")
+(princ)
